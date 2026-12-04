@@ -30,7 +30,7 @@ sudo apt install python3 upower gir1.2-appindicator3-0.1
 ## Instalacija
 
 ```bash
-git clone https://github.com/bojanvicevic/bt-battery-tray.git ~/bt-battery
+git clone https://github.com/Bojanvico/bt-battery-tray.git ~/bt-battery
 cd ~/bt-battery
 chmod +x install.sh
 ./install.sh
