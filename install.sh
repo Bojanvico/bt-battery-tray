@@ -22,13 +22,16 @@ fi
 echo "Sve zavisnosti su prisutne."
 
 # Napravi autostart
+# Putanja ide pod navodnike (zbog razmaka); po .desktop specifikaciji se unutar
+# navodnika escape-uju \, ", ` i $, a % se piše kao %%
+EXEC_PATH=$(printf '%s' "$SCRIPT_DIR/bt-battery-tray.py" | sed -e 's/[\\"`$]/\\\\&/g' -e 's/%/%%/g')
 mkdir -p "$HOME/.config/autostart"
 cat > "$DESKTOP_FILE" << EOF
 [Desktop Entry]
 Type=Application
 Name=BT Battery Tray
 Comment=Bluetooth battery indicator in system tray
-Exec=python3 $SCRIPT_DIR/bt-battery-tray.py
+Exec=python3 "$EXEC_PATH"
 Icon=bluetooth-active-symbolic
 Terminal=false
 X-GNOME-Autostart-enabled=true

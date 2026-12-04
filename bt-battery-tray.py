@@ -4,93 +4,136 @@ Bluetooth Battery Tray - prikazuje stanje baterije Bluetooth uređaja u system t
 Automatski detektuje sve povezane Bluetooth uređaje sa baterijom.
 """
 
+import re
 import subprocess
+import sys
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('AppIndicator3', '0.1')
 from gi.repository import Gtk, AppIndicator3, GLib, Gio
 
 POLL_SECONDS = 10  # Provera svakih 10 sekundi
+CONNECT_TIMEOUT_MS = 15000  # Koliko dugo čekamo da BlueZ poveže uređaj
+DBUS_TIMEOUT_MS = 5000
+UPOWER_TIMEOUT_S = 5
+
+MAC_RE = re.compile(r'([0-9a-f]{2}:){5}[0-9a-f]{2}', re.IGNORECASE)
+
+# Apple vendor ID u BlueZ Modalias-u i product ID-jevi Magic Mouse modela
+APPLE_VENDOR = 'v004c'
+MAGIC_MOUSE_PRODUCTS = ('p030d', 'p0269', 'p0310')  # Magic Mouse 1, 2, 2 (USB-C)
 
 
-def is_bt_device_connected(mac_clean):
-    """Proverava preko BlueZ D-Bus da li je uređaj sa datim MAC-om povezan."""
+_last_error = None
+
+
+def log_error(msg):
+    """Ispisuje grešku na stderr, ali istu poruku ne ponavlja svakog ciklusa."""
+    global _last_error
+    if msg != _last_error:
+        print(f'bt-battery-tray: {msg}', file=sys.stderr, flush=True)
+        _last_error = msg
+
+
+def _is_magic_mouse(props):
+    """Prepoznaje Magic Mouse po Modalias-u (vendor/product) ili po imenu."""
+    modalias = props.get('Modalias', '').lower()
+    if APPLE_VENDOR in modalias and any(p in modalias for p in MAGIC_MOUSE_PRODUCTS):
+        return True
+    return 'magic mouse' in props.get('Name', '').lower()
+
+
+def get_bluez_objects():
+    """Vraća sve BlueZ objekte (adaptere i uređaje) kao rečnik putanja -> interfejsi."""
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
         result = bus.call_sync(
             'org.bluez', '/',
             'org.freedesktop.DBus.ObjectManager', 'GetManagedObjects',
-            None, None, Gio.DBusCallFlags.NONE, -1, None
+            None, None, Gio.DBusCallFlags.NONE, DBUS_TIMEOUT_MS, None
         )
-        objects = result.get_child_value(0)
-        for i in range(objects.n_children()):
-            entry = objects.get_child_value(i)
-            interfaces = entry.get_child_value(1)
-            for j in range(interfaces.n_children()):
-                iface_entry = interfaces.get_child_value(j)
-                if iface_entry.get_child_value(0).get_string() != 'org.bluez.Device1':
-                    continue
-                props = iface_entry.get_child_value(1)
-                address = connected = None
-                for k in range(props.n_children()):
-                    prop = props.get_child_value(k)
-                    key = prop.get_child_value(0).get_string()
-                    val = prop.get_child_value(1).get_variant()
-                    if key == 'Address':
-                        address = val.get_string().lower().replace(':', '')
-                    elif key == 'Connected':
-                        connected = val.get_boolean()
-                if address == mac_clean and connected:
-                    return True
-    except Exception:
-        pass
-    return False
+        return result.unpack()[0]
+    except GLib.Error as e:
+        log_error(f'BlueZ nije dostupan: {e.message}')
+        return {}
 
 
-def get_bt_devices():
-    """Pronalazi sve povezane Bluetooth uređaje sa baterijom."""
-    devices = []
+def find_disconnected_magic_mice(objects):
+    """Vraća D-Bus putanje uparenih Magic Mouse uređaja koji trenutno nisu povezani."""
+    # Uzmi samo adaptere koji su uključeni
+    powered_adapters = {
+        path for path, ifaces in objects.items()
+        if ifaces.get('org.bluez.Adapter1', {}).get('Powered')
+    }
+    found = []
+    for path, ifaces in objects.items():
+        dev = ifaces.get('org.bluez.Device1')
+        if not dev or dev.get('Adapter') not in powered_adapters:
+            continue
+        if dev.get('Paired') and not dev.get('Connected') and _is_magic_mouse(dev):
+            found.append(path)
+    return found
+
+
+def connected_bt_macs(objects):
+    """Vraća skup MAC adresa (mala slova, sa dvotačkama) svih povezanih BT uređaja."""
+    macs = set()
+    for ifaces in objects.values():
+        dev = ifaces.get('org.bluez.Device1')
+        if dev and dev.get('Connected') and dev.get('Address'):
+            macs.add(dev['Address'].lower())
+    return macs
+
+
+def run_upower(*args):
+    """Pokreće upower sa vremenskim ograničenjem; vraća stdout ili None."""
     try:
-        result = subprocess.run(['upower', '-e'], capture_output=True, text=True)
-        for path in result.stdout.strip().splitlines():
-            path = path.strip()
-            if 'hid' not in path.lower():
-                continue
+        result = subprocess.run(
+            ['upower', *args], capture_output=True, text=True, timeout=UPOWER_TIMEOUT_S
+        )
+        return result.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_error(f'upower {" ".join(args)} nije uspeo: {e}')
+        return None
 
-            # Izvuci MAC iz upower path-a
-            mac_from_path = ''
-            for part in path.lower().split('/'):
-                if 'hid' in part:
-                    cleaned = part.replace('mouse_hid_', '').replace('_battery', '')
-                    cleaned = cleaned.replace('o', '').replace('-', '').replace(':', '')
-                    mac_from_path = ''.join(c for c in cleaned if c in '0123456789abcdef')[:12]
 
-            # Preskoči ako uređaj nije povezan
-            if mac_from_path and not is_bt_device_connected(mac_from_path):
-                continue
+def get_bt_devices(objects):
+    """Pronalazi sve povezane Bluetooth uređaje sa baterijom."""
+    listing = run_upower('-e')
+    if listing is None:
+        return []
+    connected = connected_bt_macs(objects)
 
-            info = subprocess.run(['upower', '-i', path], capture_output=True, text=True)
-            model = None
-            percentage = None
-            for line in info.stdout.splitlines():
-                line = line.strip()
-                if line.startswith('model:'):
-                    model = line.split(':', 1)[1].strip()
-                elif line.startswith('percentage:'):
-                    val = line.split(':', 1)[1].strip().replace('%', '')
-                    try:
-                        percentage = int(val)
-                    except ValueError:
-                        pass
+    devices = []
+    for path in listing.split():
+        if 'hid' not in path.lower():
+            continue
 
-            if percentage is not None and percentage > 0:
-                devices.append({
-                    'path': path,
-                    'model': model or 'BT Device',
-                    'percentage': percentage
-                })
-    except Exception:
-        pass
+        info = run_upower('-i', path)
+        if info is None:
+            continue
+
+        props = {}
+        for line in info.splitlines():
+            key, sep, val = line.strip().partition(':')
+            if sep and key not in props:
+                props[key] = val.strip()
+
+        # native-path izgleda kao "hid-bc:d0:74:c8:0c:99-battery" za miševe/tastature
+        match = MAC_RE.search(props.get('native-path', ''))
+        if match and match.group(0).lower() not in connected:
+            continue  # BT uređaj nije povezan; UPower drži staru vrednost
+
+        try:
+            percentage = round(float(props.get('percentage', '').rstrip('%')))
+        except ValueError:
+            continue
+
+        devices.append({
+            'path': path,
+            'model': props.get('model') or 'BT Device',
+            'percentage': percentage
+        })
     return devices
 
 
@@ -105,13 +148,22 @@ class BtBatteryTray:
 
         self.menu = Gtk.Menu()
         self.device_items = {}
+        self.connecting = set()  # Putanje uređaja za koje je povezivanje u toku
 
         separator = Gtk.SeparatorMenuItem()
         self.menu.append(separator)
 
+        self.autoconnect_item = Gtk.CheckMenuItem(label='Automatski poveži Magic Mouse')
+        self.autoconnect_item.set_active(True)
+        self.menu.append(self.autoconnect_item)
+
         refresh_item = Gtk.MenuItem(label='Osveži')
         refresh_item.connect('activate', lambda _: self.update())
         self.menu.append(refresh_item)
+
+        quit_item = Gtk.MenuItem(label='Izađi')
+        quit_item.connect('activate', lambda _: Gtk.main_quit())
+        self.menu.append(quit_item)
 
         self.menu.show_all()
         self.indicator.set_menu(self.menu)
@@ -124,13 +176,52 @@ class BtBatteryTray:
         GLib.timeout_add_seconds(POLL_SECONDS, self.update)
         return False
 
+    def try_connect_magic_mice(self, objects):
+        """Asinhrono pokušava da poveže upareni Magic Mouse koji je upaljen, a nije povezan.
+
+        Ako je miš ugašen, BlueZ vrati grešku (Page Timeout / Host is down) i
+        pokušaj se ponavlja u sledećem ciklusu. Poziv ne blokira GTK petlju.
+        """
+        if not self.autoconnect_item.get_active():
+            return
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        except GLib.Error as e:
+            log_error(f'Sistemski D-Bus nije dostupan: {e.message}')
+            return
+        for path in find_disconnected_magic_mice(objects):
+            if path in self.connecting:
+                continue
+            self.connecting.add(path)
+            bus.call(
+                'org.bluez', path, 'org.bluez.Device1', 'Connect',
+                None, None, Gio.DBusCallFlags.NONE, CONNECT_TIMEOUT_MS, None,
+                self._on_connect_done, path
+            )
+
+    def _on_connect_done(self, bus, res, path):
+        self.connecting.discard(path)
+        try:
+            bus.call_finish(res)
+        except GLib.Error:
+            return  # Miš je verovatno ugašen; probaćemo ponovo
+        # Povezan: osveži malo kasnije, kad UPower dobije podatak o bateriji
+        GLib.timeout_add_seconds(3, self._update_once)
+
+    def _update_once(self):
+        self.update()
+        return False
+
     def update(self):
+        objects = get_bluez_objects()
+        self.try_connect_magic_mice(objects)
+
         # Ukloni stare stavke uređaja
         for item in list(self.device_items.values()):
             self.menu.remove(item)
         self.device_items.clear()
 
-        devices = get_bt_devices()
+        devices = get_bt_devices(objects)
 
         if devices:
             labels = []
