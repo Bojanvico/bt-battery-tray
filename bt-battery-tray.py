@@ -224,11 +224,14 @@ class BtBatteryTray:
         devices = get_bt_devices(objects)
 
         if devices:
-            labels = []
-            for dev in devices:
-                labels.append(f"{dev['model']} {dev['percentage']}%")
-
-            self.indicator.set_label('  ' + '  |  '.join(labels), '')
+            if len(devices) == 1 and '/mouse_' in devices[0]['path']:
+                # Samo miš: ikona govori šta je, pa je dovoljan procenat (pun naziv je u meniju)
+                self.indicator.set_icon_full('input-mouse-symbolic', 'miš')
+                self.indicator.set_label(f"{devices[0]['percentage']}%", '')
+            else:
+                labels = [f"{dev['model']} {dev['percentage']}%" for dev in devices]
+                self.indicator.set_icon_full('battery-full-symbolic', 'baterija')
+                self.indicator.set_label('  ' + '  |  '.join(labels), '')
             self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
 
             for i, dev in enumerate(devices):
