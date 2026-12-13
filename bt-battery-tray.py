@@ -227,7 +227,7 @@ class BtBatteryTray:
             if len(devices) == 1 and '/mouse_' in devices[0]['path']:
                 # Samo miš: ikona govori šta je, pa je dovoljan procenat (pun naziv je u meniju)
                 self.indicator.set_icon_full('input-mouse-symbolic', 'miš')
-                self.indicator.set_label(f"{devices[0]['percentage']}%", '')
+                self.indicator.set_label(f"{devices[0]['percentage']}%  |", '')  # crta odvaja od ostalih ikonica
             else:
                 labels = [f"{dev['model']} {dev['percentage']}%" for dev in devices]
                 self.indicator.set_icon_full('battery-full-symbolic', 'baterija')
